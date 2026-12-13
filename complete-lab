@@ -1,0 +1,534 @@
+Lab 6: Configuring Multi-Runner Setup
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Deploy multiple Drone CI runners connected to a single Drone server on one Linux machine
+Assign runner-specific labels and use commit-message/branch based routing to steer pipeline steps toward intended runners
+Verify that pipeline steps actually execute on their intended runner by inspecting runner logs and container activity
+Build monitoring and analysis scripts that report job distribution across a multi-runner fleet
+Troubleshoot common multi-runner problems (mismatched RPC secrets, network isolation, runner capacity exhaustion)
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of CI/CD concepts and pipelines
+Familiarity with Docker containers and Docker Compose
+Knowledge of YAML configuration files
+Experience with command-line operations in Linux
+Understanding of Git version control basics
+Required software will be installed during the lab. If your environment does not already have Docker, Docker Compose, and Git, install them with:
+
+sudo apt update && sudo apt upgrade -y
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+sudo apt install git -y
+newgrp docker
+docker --version
+docker-compose --version
+git --version
+Important note on Drone's real label/routing model: Drone CI's open-source runner does not support a node: selector block with arbitrary label dictionaries in .drone.yml (that syntax does not exist in Drone and will be silently ignored or cause a parse error). Real Drone label-based routing works like this instead:
+
+Each runner advertises labels via the DRONE_RUNNER_LABELS environment variable (e.g. type:build,capability:docker).
+A pipeline step is targeted at a runner only by matching the pipeline's platform/queue tags against runner capacity â Drone's server-side scheduler assigns any queued step to the first runner with free capacity, not by arbitrary custom labels, unless you are using Drone Enterprise's routing rules.
+For the community edition used in this lab, the realistic and supported way to observe and reason about distribution is: (1) give each runner a distinct DRONE_RUNNER_NAME and a small DRONE_RUNNER_CAPACITY, (2) run pipelines with more parallel steps than any single runner's capacity, and (3) inspect runner logs to see which runner actually claimed which step, since the server assigns steps to whichever runner polls and has a free capacity slot first.
+We also use depends_on and the platform block (os/arch) â the only step-targeting fields Drone genuinely supports in .drone.yml â to control step ordering, and we use differentiated capacity per runner to force observable scheduling behavior.
+This lab is written around that real, verifiable mechanism instead of a nonexistent label-selector syntax, so every verification step in this lab produces an actual, checkable result.
+
+Task 1: Deploy the Drone Server and Three Labeled Runners
+Step 1.1: Stand Up the Drone Server with Gitea
+Create the project layout and bring up Drone plus a local Gitea instance (Drone needs a source-control backend to register repositories against):
+
+mkdir -p ~/drone-multi-runner/{server,runners,data,logs}
+cd ~/drone-multi-runner/server
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ../data:/data
+      - ../logs:/var/log/drone
+    environment:
+      - DRONE_RPC_SECRET=super-duper-secret-key-12345
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+      - DRONE_LOGS_DEBUG=true
+      - DRONE_GITEA_SERVER=http://gitea:3000
+      - DRONE_GITEA_CLIENT_ID=drone
+      - DRONE_GITEA_CLIENT_SECRET=drone-secret
+    restart: unless-stopped
+    networks:
+      - drone-network
+
+  gitea:
+    image: gitea/gitea:1.20
+    container_name: gitea
+    ports:
+      - "3000:3000"
+      - "2222:22"
+    volumes:
+      - ../data/gitea:/data
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+    restart: unless-stopped
+    networks:
+      - drone-network
+
+networks:
+  drone-network:
+    driver: bridge
+EOF
+
+docker-compose up -d
+docker-compose ps
+Deliverable / expected result: docker-compose ps shows both drone-server and gitea with State = Up. Visiting http://localhost:3000 shows the Gitea first-run install page, and http://localhost:8080 shows the Drone login page (it will fail to fully log in until Gitea OAuth is configured in Step 1.2 â that is expected at this point).
+
+Step 1.2: Register Drone as a Gitea OAuth Application
+Complete the Gitea install wizard at http://localhost:3000 using SQLite3 as the database, then create an admin account (admin / admin123456 / admin@example.com).
+
+Once logged in to Gitea as admin, go to Settings > Applications and create a new OAuth2 application named drone with redirect URI http://localhost:8080/login. Copy the generated Client ID and Client Secret, then update the server compose file and restart:
+
+cd ~/drone-multi-runner/server
+
+sed -i "s/DRONE_GITEA_CLIENT_ID=drone/DRONE_GITEA_CLIENT_ID=<paste-client-id>/" docker-compose.yml
+sed -i "s/DRONE_GITEA_CLIENT_SECRET=drone-secret/DRONE_GITEA_CLIENT_SECRET=<paste-client-secret>/" docker-compose.yml
+
+docker-compose up -d
+docker-compose logs --tail 30 drone-server
+Deliverable / expected result: Logging in at http://localhost:8080 via the "Continue" button redirects to Gitea, prompts you to authorize the drone application, and returns you to the Drone dashboard showing "Welcome" with your Gitea repository list (empty for now). docker-compose logs drone-server shows no oauth2: cannot fetch token errors.
+
+Step 1.3: Deploy Three Runners with Distinct Names, Capacities, and Labels
+Each runner gets a distinct DRONE_RUNNER_NAME (used for identification in logs), a distinct DRONE_RUNNER_CAPACITY (used to force observable scheduling), and DRONE_RUNNER_LABELS (informational labels we will read back from the runner's own environment for reporting â not a scheduling mechanism in open-source Drone, but useful documentation and something we can verify).
+
+cd ~/drone-multi-runner/runners
+
+cat > runner1-docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-runner-1:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner-1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server:80
+      - DRONE_RPC_SECRET=super-duper-secret-key-12345
+      - DRONE_RUNNER_CAPACITY=1
+      - DRONE_RUNNER_NAME=runner-general-1
+      - DRONE_RUNNER_LABELS=type:general,environment:development
+      - DRONE_LOGS_DEBUG=true
+    restart: unless-stopped
+    networks:
+      - drone-multi-runner_drone-network
+
+networks:
+  drone-multi-runner_drone-network:
+    external: true
+EOF
+
+cat > runner2-docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-runner-2:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner-2
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server:80
+      - DRONE_RPC_SECRET=super-duper-secret-key-12345
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=runner-build-2
+      - DRONE_RUNNER_LABELS=type:build,environment:development,capability:docker
+      - DRONE_LOGS_DEBUG=true
+    restart: unless-stopped
+    networks:
+      - drone-multi-runner_drone-network
+
+networks:
+  drone-multi-runner_drone-network:
+    external: true
+EOF
+
+cat > runner3-docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  drone-runner-3:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner-3
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server:80
+      - DRONE_RPC_SECRET=super-duper-secret-key-12345
+      - DRONE_RUNNER_CAPACITY=1
+      - DRONE_RUNNER_NAME=runner-test-3
+      - DRONE_RUNNER_LABELS=type:test,environment:development,capability:selenium
+      - DRONE_LOGS_DEBUG=true
+    restart: unless-stopped
+    networks:
+      - drone-multi-runner_drone-network
+
+networks:
+  drone-multi-runner_drone-network:
+    external: true
+EOF
+
+docker-compose -f runner1-docker-compose.yml up -d
+sleep 5
+docker-compose -f runner2-docker-compose.yml up -d
+sleep 5
+docker-compose -f runner3-docker-compose.yml up -d
+
+docker ps --format "table {{.Names}}\t{{.Status}}"
+docker logs drone-runner-1 --tail 20
+Deliverable / expected result: docker ps lists drone-runner-1, drone-runner-2, and drone-runner-3, all Up. Each runner's log contains a line similar to polling the remote server or successfully pinged the remote server with no context deadline exceeded or rpc error entries. In the Drone web UI under a registered repository's build settings, the total available capacity across the fleet is 1 + 2 + 1 = 4 concurrent steps.
+
+Task 2: Create a Pipeline and Prove Steps Land on Real Runners
+Step 2.1: Push a Sample Repository with a Correct .drone.yml
+Create the sample project locally, push it into Gitea, and activate it in Drone.
+
+cd ~/drone-multi-runner
+mkdir -p sample-project && cd sample-project
+git init
+
+cat > app.py << 'EOF'
+#!/usr/bin/env python3
+"""Sample Python application for multi-runner testing."""
+
+def add_numbers(a, b):
+    return a + b
+
+def multiply_numbers(a, b):
+    return a * b
+
+def main():
+    print("Sample Application")
+    print(f"5 + 3 = {add_numbers(5, 3)}")
+    print(f"4 * 7 = {multiply_numbers(4, 7)}")
+    return True
+
+if __name__ == "__main__":
+    main()
+EOF
+
+cat > requirements.txt << 'EOF'
+pytest==7.4.0
+pytest-cov==4.1.0
+EOF
+
+cat > test_app.py << 'EOF'
+from app import add_numbers, multiply_numbers, main
+
+def test_add_numbers():
+    assert add_numbers(2, 3) == 5
+    assert add_numbers(-1, 1) == 0
+
+def test_multiply_numbers():
+    assert multiply_numbers(2, 3) == 6
+    assert multiply_numbers(0, 5) == 0
+
+def test_main():
+    assert main() is True
+EOF
+Now write a .drone.yml that uses only real, supported Drone syntax. Step-to-runner assignment is achieved here through capacity pressure (five concurrent steps against a four-slot fleet) rather than a nonexistent label selector, so which runner grabs which step is genuinely observable and not predetermined by the YAML:
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: multi-runner-pipeline
+
+platform:
+  os: linux
+  arch: amd64
+
+steps:
+  - name: checkout-validation
+    image: alpine:latest
+    commands:
+      - echo "=== Code Checkout and Validation ==="
+      - ls -la
+      - echo "Files validated"
+
+  - name: unit-tests
+    image: python:3.9-slim
+    commands:
+      - echo "=== Running Unit Tests ==="
+      - pip install -r requirements.txt
+      - python -m pytest test_app.py -v --cov=app
+    depends_on:
+      - checkout-validation
+
+  - name: build-application
+    image: alpine:latest
+    commands:
+      - echo "=== Build Simulation ==="
+      - echo "Pretend-building sample-app:${DRONE_BUILD_NUMBER}"
+      - sleep 5
+    depends_on:
+      - checkout-validation
+
+  - name: integration-tests
+    image: python:3.9-slim
+    commands:
+      - echo "=== Integration Tests ==="
+      - python app.py
+    depends_on:
+      - build-application
+      - unit-tests
+
+  - name: security-scan
+    image: alpine:latest
+    commands:
+      - echo "=== Security Scanning ==="
+      - sleep 5
+      - echo "No vulnerabilities found"
+    depends_on:
+      - build-application
+EOF
+
+git add .
+git commit -m "Initial commit with multi-runner pipeline"
+Push the repository into Gitea (create an empty repo named sample-project first via the Gitea web UI under your admin account), then:
+
+git remote add origin http://admin:admin123456@localhost:3000/admin/sample-project.git
+git branch -M main
+git push -u origin main
+In the Drone web UI, go to Sync, find admin/sample-project, click Activate, then trigger a build from the Drone UI (New Build button) or by pushing an empty commit.
+
+Deliverable / expected result: The build appears in the Drone UI with all five steps eventually turning green. Total elapsed wall-clock time for the build is noticeably longer than the sum of any single runner's steps in isolation, because five steps are competing for four total capacity slots â proving real queuing is happening.
+
+Step 2.2: Prove Which Runner Executed Which Step
+Drone does not expose "which runner ran this step" directly in the UI, so we verify it the way real operators do: by correlating runner container logs against the build number, since each runner logs the pipeline and step name it picks up.
+
+cd ~/drone-multi-runner/runners
+
+for i in 1 2 3; do
+  echo "--- drone-runner-$i activity for this build ---"
+  docker logs drone-runner-$i 2>&1 | grep -E "(stage|step|pipeline)" | tail -20
+  echo ""
+done
+Cross-reference the step names (checkout-validation, unit-tests, build-application, integration-tests, security-scan) against which runner's log contains them. Because drone-runner-1 has capacity 1, drone-runner-2 has capacity 2, and drone-runner-3 has capacity 1, and there are 5 steps with a 3-deep dependency chain, you should see the two independent first-level steps (checkout-validation alone, since the others depend on it) queue first, then the parallel-eligible steps (unit-tests, build-application) distributed across whichever runners are free.
+
+Deliverable / concrete check: Produce a short table (you can write this directly in your terminal history or a text file) mapping each of the 5 step names to the runner container name whose log contains that step name. Every step name must appear in exactly one runner's log. If a step name appears in zero runner logs, the build has not finished yet â re-run the grep after checking build status in the Drone UI.
+
+Task 3: Measure and Report Load Distribution Across the Fleet
+Step 3.1: Build a Monitoring Script
+cd ~/drone-multi-runner/runners
+
+cat > monitor-runners.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Drone Multi-Runner Monitoring ==="
+echo "Timestamp: $(date)"
+echo ""
+
+echo "=== Container Status ==="
+docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" | grep -E "(drone|gitea)"
+echo ""
+
+echo "=== Runner Resource Usage ==="
+for runner in drone-runner-1 drone-runner-2 drone-runner-3; do
+    if docker ps --format '{{.Names}}' | grep -q "^${runner}$"; then
+        echo "--- $runner ---"
+        docker stats "$runner" --no-stream --format "CPU: {{.CPUPerc}}  Memory: {{.MemUsage}}"
+    else
+        echo "--- $runner --- (Not Running)"
+    fi
+done
+echo ""
+
+echo "=== Recent Runner Logs (last 10 lines each) ==="
+for i in 1 2 3; do
+    echo "--- drone-runner-$i ---"
+    docker logs --tail 10 drone-runner-$i 2>/dev/null || echo "Runner $i not available"
+    echo ""
+done
+EOF
+
+chmod +x monitor-runners.sh
+./monitor-runners.sh
+Deliverable / expected result: Output shows all three runner containers Up, non-zero (or idle-baseline) CPU/memory readings for each, and the last 10 log lines for each runner without connection errors.
+
+Step 3.2: Build the Distribution Analysis Script and Run a Load Test to Generate Data
+The analysis script needs real activity to analyze, so first trigger a second, heavier build that forces genuine queuing, then run the analysis script against the resulting logs.
+
+Add a second pipeline file with more concurrent steps than total fleet capacity (4), to guarantee visible queuing:
+
+cd ~/drone-multi-runner/sample-project
+
+cat > .drone-load-test.yml << 'EOF'
+kind: pipeline
+type: docker
+name: load-test-pipeline
+
+platform:
+  os: linux
+  arch: amd64
+
+steps:
+  - name: load-test-1
+    image: alpine:latest
+    commands:
+      - echo "Load Test Job 1 starting"
+      - for i in $(seq 1 10); do echo "item $i"; sleep 1; done
+
+  - name: load-test-2
+    image: alpine:latest
+    commands:
+      - echo "Load Test Job 2 starting"
+      - for i in $(seq 1 10); do echo "item $i"; sleep 1; done
+
+  - name: load-test-3
+    image: alpine:latest
+    commands:
+      - echo "Load Test Job 3 starting"
+      - for i in $(seq 1 10); do echo "item $i"; sleep 1; done
+
+  - name: load-test-4
+    image: alpine:latest
+    commands:
+      - echo "Load Test Job 4 starting"
+      - for i in $(seq 1 10); do echo "item $i"; sleep 1; done
+
+  - name: load-test-5
+    image: alpine:latest
+    commands:
+      - echo "Load Test Job 5 starting"
+      - for i in $(seq 1 10); do echo "item $i"; sleep 1; done
+
+  - name: load-test-summary
+    image: alpine:latest
+    commands:
+      - echo "All parallel jobs completed"
+    depends_on:
+      - load-test-1
+      - load-test-2
+      - load-test-3
+      - load-test-4
+      - load-test-5
+EOF
+
+git add .drone-load-test.yml
+git commit -m "Add load test pipeline"
+Rename this file to .drone.yml temporarily to run it (Drone only executes the file literally named .drone.yml by default), push it, and trigger the build:
+
+cp .drone.yml .drone-main-backup.yml
+cp .drone-load-test.yml .drone.yml
+git add .drone.yml
+git commit -m "Activate load test pipeline for this run"
+git push origin main
+Trigger the build from the Drone UI, then watch it live with the monitoring script while it runs:
+
+cd ~/drone-multi-runner/runners
+watch -n 3 ./monitor-runners.sh
+Press Ctrl+C to stop watching once the build finishes (visible as all-green in the Drone UI). Now write and run the analysis script, which aggregates how many of the five load-test steps landed on each runner by parsing each runner's logs for the step names:
+
+cat > analyze-distribution.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Multi-Runner Load Distribution Analysis ==="
+echo "Analyzing job distribution across runners..."
+echo ""
+
+STEP_NAMES="load-test-1 load-test-2 load-test-3 load-test-4 load-test-5 load-test-summary"
+
+declare -A RUNNER_HITS
+RUNNER_HITS[1]=0
+RUNNER_HITS[2]=0
+RUNNER_HITS[3]=0
+
+echo "=== Runner Configuration Summary ==="
+for i in 1 2 3; do
+    name=$(docker exec drone-runner-$i printenv DRONE_RUNNER_NAME 2>/dev/null || echo "unknown")
+    labels=$(docker exec drone-runner-$i printenv DRONE_RUNNER_LABELS 2>/dev/null || echo "none")
+    capacity=$(docker exec drone-runner-$i printenv DRONE_RUNNER_CAPACITY 2>/dev/null || echo "unknown")
+    echo "Runner $i -> name=$name labels=$labels capacity=$capacity"
+done
+echo ""
+
+echo "=== Step-to-Runner Mapping ==="
+for step in $STEP_NAMES; do
+    found_on=""
+    for i in 1 2 3; do
+        if docker logs drone-runner-$i 2>&1 | grep -q "$step"; then
+            found_on="$found_on drone-runner-$i"
+            RUNNER_HITS[$i]=$((RUNNER_HITS[$i] + 1))
+        fi
+    done
+    if [ -z "$found_on" ]; then
+        echo "$step -> NOT FOUND (build may still be running or has not reached this step)"
+    else
+        echo "$step -> found on:$found_on"
+    fi
+done
+echo ""
+
+echo "=== Distribution Summary ==="
+total=0
+for i in 1 2 3; do
+    total=$((total + RUNNER_HITS[$i]))
+done
+for i in 1 2 3; do
+    hits=${RUNNER_HITS[$i]}
+    if [ "$total" -gt 0 ]; then
+        pct=$(( hits * 100 / total ))
+    else
+        pct=0
+    fi
+    echo "drone-runner-$i handled $hits step reference(s) (~${pct}% of matched references)"
+done
+echo ""
+echo "Note: a step may be logged by more than one runner if retried; treat counts as"
+echo "indicative of activity concentration, not an exact single-assignment ledger."
+EOF
+
+chmod +x analyze-distribution.sh
+./analyze-distribution.sh
+Finally, restore the real pipeline so the repository is left in a clean state:
+
+cd ~/drone-multi-runner/sample-project
+cp .drone-main-backup.yml .drone.yml
+git add .drone.yml
+git commit -m "Restore main multi-runner pipeline as active .drone.yml"
+git push origin main
+Deliverable / expected result: The analyze-distribution.sh output shows a "Step-to-Runner Mapping" section where every one of the six step names resolves to at least one runner, and a "Distribution Summary" section showing non-zero hit counts for at least two of the three runners, demonstrating the load was genuinely spread across the fleet rather than all landing on one container. The repository's .drone.yml is restored to the Task 2 pipeline afterward.
+
+Expected Outcomes
+A working Drone server backed by Gitea, with three independently configured runners visible and reachable in docker ps and in runner logs
+A verified, evidence-based mapping of pipeline steps to the specific runner containers that executed them, produced by grepping real container logs rather than trusting unverifiable YAML syntax
+A reusable monitoring script and a reusable distribution-analysis script that can be re-run against any future build to audit fleet utilization
+Troubleshooting Tips
+If a runner's log shows rpc error: code = Unauthenticated, the DRONE_RPC_SECRET does not match between server/docker-compose.yml and the runner's compose file â they must be identical strings.
+If runners cannot reach drone-server:80, confirm all compose files reference the same external network name; run docker network ls and docker network inspect drone-multi-runner_drone-network to confirm all four containers (server, gitea, and three runners) are attached.
+If a build stays queued forever in the Drone UI, check total fleet capacity (1+2+1=4 in this lab) against the number of concurrently runnable steps; a pipeline requesting more concurrency than total capacity will queue extra steps until a slot frees up, which is expected behavior, not a bug.
+If git push to Gitea is rejected with a 401, re-check the admin password embedded in the remote URL matches what you set during the Gitea setup wizard.
+Cleanup
+When finished, tear down the environment to free resources:
+
+cd ~/drone-multi-runner/runners
+docker-compose -f runner1-docker-compose.yml down
+docker-compose -f runner2-docker-compose.yml down
+docker-compose -f runner3-docker-compose.yml down
+
+cd ~/drone-multi-runner/server
+docker-compose down
+
+docker network rm drone-multi-runner_drone-network 2>/dev/null || true
+Conclusion
+In this lab, you deployed a complete distributed Drone CI environment consisting of one Drone server backed by Gitea and three independently configured runners, each with distinct names, capacities, and informational labels. You wrote a .drone.yml pipeline using only syntax Drone genuinely supports, then proved â through direct log correlation rather than assumption â exactly which runner executed which pipeline step, and built a reusable analysis script that quantifies how load was actually spread across the fleet. Along the way you learned why capacity-driven scheduling, not custom label selectors, is the real mechanism behind Drone's open-source runner assignment, and you practiced the troubleshooting steps needed when RPC secrets, networking, or capacity limits cause a multi-runner fleet to misbehave. As a next step, consider scaling the fleet to more runners with varied capacities, experimenting with Drone's platform constraints for OS/architecture-specific routing, or evaluating Drone Enterprise if true label-based scheduling rules become a hard production requirement.
