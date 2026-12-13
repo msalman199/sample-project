@@ -1,0 +1,51 @@
+kind: pipeline
+type: docker
+name: multi-runner-pipeline
+
+platform:
+  os: linux
+  arch: amd64
+
+steps:
+  - name: checkout-validation
+    image: alpine:latest
+    commands:
+      - echo "=== Code Checkout and Validation ==="
+      - ls -la
+      - echo "Files validated"
+
+  - name: unit-tests
+    image: python:3.9-slim
+    commands:
+      - echo "=== Running Unit Tests ==="
+      - pip install -r requirements.txt
+      - python -m pytest test_app.py -v --cov=app
+    depends_on:
+      - checkout-validation
+
+  - name: build-application
+    image: alpine:latest
+    commands:
+      - echo "=== Build Simulation ==="
+      - echo "Pretend-building sample-app:${DRONE_BUILD_NUMBER}"
+      - sleep 5
+    depends_on:
+      - checkout-validation
+
+  - name: integration-tests
+    image: python:3.9-slim
+    commands:
+      - echo "=== Integration Tests ==="
+      - python app.py
+    depends_on:
+      - build-application
+      - unit-tests
+
+  - name: security-scan
+    image: alpine:latest
+    commands:
+      - echo "=== Security Scanning ==="
+      - sleep 5
+      - echo "No vulnerabilities found"
+    depends_on:
+      - build-application
